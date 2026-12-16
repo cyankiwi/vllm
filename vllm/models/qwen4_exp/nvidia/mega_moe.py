@@ -30,7 +30,10 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MegaMoEWeightFormat,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
-from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+    GateLinear,
+    router_fp32_kwargs,
+)
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -353,7 +356,10 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // ep_group.world_size
 
         self.gate = GateLinear(
-            config.hidden_size, config.num_experts, prefix=f"{prefix}.gate"
+            config.hidden_size,
+            config.num_experts,
+            prefix=f"{prefix}.gate",
+            **router_fp32_kwargs(config),
         )
         self.shared_expert_gate = ReplicatedLinear(
             config.hidden_size,

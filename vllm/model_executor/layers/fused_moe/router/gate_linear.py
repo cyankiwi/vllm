@@ -22,6 +22,22 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 
+def router_fp32_kwargs(config) -> dict:
+    """Opt-in FP32 router logits for softmax-routed MoEs whose stock gate is a BF16
+    GEMM (Qwen3-Next / Qwen4Exp): `router_fp32: true` in the HF text config or
+    `VLLM_ROUTER_FP32=1`. BF16 router outputs make many rank-k / k+1 decisions
+    exact ties; FP32 logits keep the checkpoint's BF16 weights and inputs but
+    compute and return the product in FP32. Default: unchanged."""
+    import os
+
+    if (
+        getattr(config, "router_fp32", False)
+        or os.environ.get("VLLM_ROUTER_FP32") == "1"
+    ):
+        return {"out_dtype": torch.float32, "force_fp32_compute": True}
+    return {}
+
+
 @PluggableLayer.register("gate_linear")
 class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:

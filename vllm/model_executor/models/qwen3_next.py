@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
 )
+from vllm.model_executor.layers.fused_moe.router.gate_linear import router_fp32_kwargs
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -210,6 +211,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             config.num_experts,
             quant_config=gate_quant_config,
             prefix=f"{prefix}.gate",
+            **router_fp32_kwargs(config),
         )
 
         self.shared_expert_gate = ReplicatedLinear(
