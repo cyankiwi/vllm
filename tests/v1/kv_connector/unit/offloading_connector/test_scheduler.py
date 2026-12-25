@@ -110,6 +110,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     HiSparseHostManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
@@ -421,6 +422,64 @@ def test_swa_offload_window_covers_unaligned_hit(
     if needs_left:
         assert {left_key, swa[end - 1]} <= set(job.keys)
     manager.complete_load(job.keys, state.make_req_context())
+
+
+@pytest.mark.parametrize("prompt_tokens", [4097, 4552])
+def test_dflash_offload_stores_the_window_a_hit_loads(prompt_tokens):
+    """Under sparse retention, the DFlash-2 drafter KV of a request is offloaded
+    for the whole window before the prompt's hit boundary, not only for the
+    tail that a request ending at the prompt itself reads. Otherwise a request
+    that extends a history is recomputed although every other group hit."""
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+    )
+    config.cache_config.prefix_cache_retention_interval = 0
+    attention = dict(block_size=512, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    drafter = AttentionSpec(**(attention | dict(block_size=64)))
+    kv_config = KVCacheConfig(
+        num_blocks=4096,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(**attention)),
+            make_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    drafter, sliding_window=256, num_speculative_tokens=2
+                ),
+            ),
+        ],
+    )
+    kv_config = as_single_stage(kv_config)
+    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    first = create_request(
+        request_id=1, num_tokens=prompt_tokens, common_prefix_len=prompt_tokens
+    )
+    scheduler.on_new_request(first)
+    state = scheduler._req_status[first.request_id]
+    for tokens_per_block, group in zip((512, 64), state.group_states):
+        group.block_ids[:] = range(1, cdiv(prompt_tokens, tokens_per_block) + 1)
+    output = SimpleNamespace(
+        num_scheduled_tokens={first.request_id: prompt_tokens}, finished_req_ids=[]
+    )
+    [job_id] = _store_jobs(scheduler, output)
+    manager = spec.get_manager(None)
+    assert isinstance(manager, CPUOffloadingManager)
+    manager.complete_store(
+        scheduler._job_statuses[job_id].keys,
+        state.make_req_context(),
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+    # A later turn on the same history, with no KV left on the GPU.
+    later = create_request(
+        request_id=2, num_tokens=prompt_tokens + 5, common_prefix_len=prompt_tokens
+    )
+    scheduler.on_new_request(later)
+
+    assert scheduler.get_num_new_matched_tokens(later, 0) == (4096, True)
 
 
 def _make_partial_tail_scheduler(

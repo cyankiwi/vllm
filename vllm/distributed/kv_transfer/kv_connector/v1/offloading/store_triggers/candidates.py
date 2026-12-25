@@ -17,7 +17,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
 )
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     OffloadKey,
@@ -325,7 +328,7 @@ def _reachable_store_block_mask(
             ),
             extra_retained_tokens=0,
         )
-    return group_config.manager_cls.reachable_block_mask(
+    mask = group_config.manager_cls.reachable_block_mask(
         start_block=start_chunk_idx * blocks_per_chunk,
         end_block=end_chunk_idx * blocks_per_chunk,
         alignment_tokens=config.alignment_tokens,
@@ -340,6 +343,31 @@ def _reachable_store_block_mask(
             else None
         ),
     )
+    if mask is not None and isinstance(
+        manager_config.params, DFlashSlidingWindowManager.Params
+    ):
+        # A hit at a boundary loads the whole window before it (see
+        # `_sliding_window_lookup`), not only the tail that a request ending at
+        # the boundary reads. Keep that window storable too, or its oldest
+        # blocks are never offloaded and the hit is refused.
+        hit_alignment = config.alignment_tokens
+        if hit_alignment:
+            start_block = start_chunk_idx * blocks_per_chunk
+            end_block = end_chunk_idx * blocks_per_chunk
+            for boundary_tokens in reachable_boundaries:
+                hit_tokens = boundary_tokens // hit_alignment * hit_alignment
+                hit_block = hit_tokens // group_config.block_size
+                window_blocks = (
+                    (group_config.load_window_size_in_chunks(hit_tokens) or 0)
+                    * group_config.tokens_per_chunk
+                    // group_config.block_size
+                )
+                for j in range(
+                    max(start_block, hit_block - window_blocks),
+                    min(end_block, hit_block),
+                ):
+                    mask[j - start_block] = True
+    return mask
 
 
 def final_swa_tail_start_chunk(
