@@ -812,6 +812,14 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     [examples/generate/multimodal/granite_docling_density_router_online.py](../../examples/generate/multimodal/granite_docling_density_router_online.py).
 
 !!! note
+    `Inkling2ForConditionalGeneration` and Inkling 2 Mini
+    (`Inkling2LoopForConditionalGeneration`) also load checkpoints whose routed
+    experts and attention layers were quantized with
+    [LLM Compressor](../features/quantization/llm_compressor/README.md), including
+    QuIP rotations and FP8 KV cache scales. The experts must be saved as one linear
+    layer per expert and projection (`experts.N.gate_proj`, `up_proj`, `down_proj`).
+
+!!! note
     On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
     (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
     (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with

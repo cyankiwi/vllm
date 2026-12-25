@@ -60,9 +60,9 @@ Compressed-tensors NVFP4 checkpoints with a QuIP-style Hadamard input transform 
 
 Other transforms, older GPUs, and an explicit `--linear-backend` other than `auto` or `humming` use the generic transform path, which applies the transform separately before the selected kernel.
 
-Routed MoE experts support online input transforms with the Triton and Marlin MoE backends. All experts must share the same non-randomized `hadamard` or `random-hadamard` transform, with identical gate and up transforms. Other MoE backends, output transforms, learned `hadamard` matrices, feature padding, LoRA, and fused shared experts raise an error at load time.
+Routed MoE experts support online input transforms with the Triton, Marlin, and Humming (`hadamard` only) MoE backends. All experts must share the same non-randomized `hadamard` or `random-hadamard` transform, with identical gate and up transforms. Other MoE backends, output transforms, learned `hadamard` matrices, feature padding, LoRA, and fused shared experts raise an error at load time.
 
-Compressed-tensors transforms support tensor parallelism (`--tensor-parallel-size N`). Block-diagonal transforms (`head_dim` set) require `head_dim` to divide each rank's input size for input transforms, or each transformed output partition size for output transforms. Full-width transforms (no `head_dim`) are supported only on dimensions that are not split across ranks, such as the input of column-parallel layers and the output of row-parallel layers.
+Compressed-tensors transforms support tensor parallelism (`--tensor-parallel-size N`). Block-diagonal transforms (`head_dim` set) require `head_dim` to divide each rank's input size for input transforms, or each transformed output partition size for output transforms. Full-width transforms (no `head_dim`) are supported only on dimensions that are not split across ranks, such as the input of column-parallel layers and the output of row-parallel layers. MoE layers whose intermediate size per rank is not a multiple of `head_dim` can shard their experts instead, with `--enable-expert-parallel`.
 
 !!! note
     The `fp_quant` quantization method and the QuTLASS backend have been removed. Use a compressed-tensors checkpoint instead.

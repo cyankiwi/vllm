@@ -37,6 +37,7 @@ from vllm.lora.layers import (
     MergedColumnParallelLinearVariableSliceWithLoRA,
 )
 from vllm.lora.punica_wrapper import PunicaWrapperBase
+from vllm.model_executor.layers.fused_moe import MoERunner
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 
 from .moe import Inkling2MoE
@@ -249,10 +250,12 @@ def add_linear_lora(
 
 def _expert_lora_capable(module: nn.Module) -> bool:
     """Whether `module` is an `Inkling2MoE` whose experts take LoRA. The
-    NVFP4 / MXFP8 experts do not, so their MoE is no LoRA target and only the
-    attention takes adapters."""
-    return isinstance(module, Inkling2MoE) and getattr(
-        module.experts, "supports_lora", True
+    NVFP4 / MXFP8 and `FusedMoE` experts do not, so their MoE is no LoRA target
+    and only the attention takes adapters."""
+    return (
+        isinstance(module, Inkling2MoE)
+        and not isinstance(module.experts, MoERunner)
+        and getattr(module.experts, "supports_lora", True)
     )
 
 

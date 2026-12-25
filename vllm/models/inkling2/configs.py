@@ -15,6 +15,12 @@ INKLING2_LOOP_ARCHITECTURE = "Inkling2LoopForConditionalGeneration"
 class Inkling2ModelConfig(PreTrainedConfig):
     model_type = "inkling2_model"
     keys_to_ignore_at_inference = ["past_key_values"]
+    # The names under which transformers saves these fields.
+    attribute_map: ClassVar[dict[str, str]] = {
+        "conv_kernel_size": "sconv_kernel_size",
+        "max_position_embeddings": "model_max_length",
+        "moe_intermediate_size": "intermediate_size",
+    }
 
     def __init__(
         self,
@@ -84,7 +90,6 @@ class Inkling2ModelConfig(PreTrainedConfig):
         self.sconv_kernel_size = sconv_kernel_size
         self.rms_norm_eps = rms_norm_eps
         self.model_max_length = model_max_length
-        self.max_position_embeddings = model_max_length
         self.log_scaling_n_floor = log_scaling_n_floor
         self.log_scaling_alpha = log_scaling_alpha
         self.use_value_norm_no_gamma = use_value_norm_no_gamma
@@ -122,6 +127,10 @@ class Inkling2ModelConfig(PreTrainedConfig):
                 raise ValueError(
                     "Loop K/V messages require attn_res_normalize_values=True"
                 )
+            # transformers also saves the loop fields and layer types separately.
+            if loop_num_passes == loop_config["num_passes"]:
+                loop_num_passes = None
+        kwargs.pop("layer_types", None)
         self.loop_config = loop_config
         # Serving options of variable-loop checkpoints (set through
         # --hf-overrides '{"text_config": {...}}'): the number of loop passes
@@ -214,6 +223,13 @@ class Inkling2MMConfig(PreTrainedConfig):
                 f"model_type {self.model_type} checkpoints use architectures "
                 f"[{self.architecture!r}], got {architectures!r}"
             )
+        if vision_config is not None:
+            # The names under which transformers saves these fields.
+            aliases = {
+                "patch_size": "native_patch_size",
+                "spatial_merge_size": "adapter_merge_size",
+            }
+            vision_config = {aliases.get(k, k): v for k, v in vision_config.items()}
         self.vision_config = vision_config
         # The checkpoint's unembedding runs in BF16 with an FP32 output.
         kwargs.setdefault("head_dtype", "float32")

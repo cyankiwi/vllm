@@ -993,3 +993,23 @@ def test_rocm_mixed_nvfp4_activation_override(tmp_path, monkeypatch):
     eager_lp = run(enforce_eager=True)
     for g, e in zip(graph_lp, eager_lp):
         torch.testing.assert_close(torch.tensor(g), torch.tensor(e), rtol=0, atol=1e-2)
+
+
+def test_configs_saved_by_transformers():
+    """`save_pretrained` renames some fields and saves the loop's twice."""
+    released = Inkling2MMConfig(
+        text_config=TINY_CONFIG["text_config"],
+        vision_config={"native_patch_size": 20, "adapter_merge_size": 2},
+    )
+    text = dict(TINY_CONFIG["text_config"])
+    text["moe_intermediate_size"] = text.pop("intermediate_size")
+    text["conv_kernel_size"] = 4
+    text["layer_types"] = ["hybrid_sliding", "hybrid"]
+    saved = Inkling2MMConfig(
+        text_config=text, vision_config={"patch_size": 20, "spatial_merge_size": 2}
+    )
+    assert saved.to_dict() == released.to_dict()
+
+    loop = TINY_LOOP_CONFIG["text_config"]["loop_config"] | {"is_varloop": False}
+    text = TINY_LOOP_CONFIG["text_config"] | {"loop_config": loop}
+    assert Inkling2ModelConfig(**text, loop_num_passes=3).num_loop_passes == 3

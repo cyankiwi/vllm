@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2 mixture-of-experts layer (routed experts only, NVFP4 or MXFP8).
+"""Inkling2 mixture-of-experts layer (routed experts only, NVFP4 or MXFP8;
+compressed-tensors experts run on vLLM's `FusedMoE`).
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
@@ -21,6 +22,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, MoERunner
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import (
     refill_derived,
@@ -338,14 +343,34 @@ class Inkling2RoutingCapture(nn.Module):
 
 class Inkling2MoE(nn.Module):
     def __init__(
-        self, config, quant_format: QuantFormat, visit_ids: Sequence[int] = (0,)
+        self,
+        config,
+        quant_format: QuantFormat | CompressedTensorsConfig,
+        visit_ids: Sequence[int] = (0,),
+        prefix: str = "",
     ) -> None:
         """`visit_ids`: the routed-experts capture row of each pass of the
-        layer (`Inkling2ModelConfig.layer_visit_ids`)."""
+        layer (`Inkling2ModelConfig.layer_visit_ids`); `prefix`: the layer's
+        name in compressed-tensors checkpoints."""
         super().__init__()
         assert config.n_shared_experts == 0
         self.gate = Inkling2Gate(config)
-        self.experts = Inkling2Experts(config, quant_format)
+        self.experts: Inkling2Experts | MoERunner
+        if isinstance(quant_format, CompressedTensorsConfig):
+            self.experts = FusedMoEFactory(
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                quant_config=quant_format,
+                prefix=f"{prefix}.experts",
+                custom_routing_function=self._route,
+                activation="situ",
+                activation_situ_beta=config.mlp_gate_softcap,
+                activation_situ_linear_beta=config.mlp_up_softcap,
+            )
+        else:
+            self.experts = Inkling2Experts(config, quant_format)
         self.routing_captures = nn.ModuleList(
             Inkling2RoutingCapture(visit) for visit in visit_ids
         )
@@ -355,14 +380,21 @@ class Inkling2MoE(nn.Module):
             persistent=False,
         )
 
-    def routed_expert_ids(self, x: torch.Tensor) -> torch.Tensor:
-        """Each token's top-k expert ids `[T, topk]` over all experts: the
-        selection of the routing kernels (`select_experts`, `route`)."""
+    def _route(
+        self, hidden_states: torch.Tensor, **kwargs: object
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each token's top-k routing weights and expert ids `[T, topk]` over all
+        experts: the selection of the routing kernels (`select_experts`, `route`)."""
         gate = self.gate
-        ids, _, _ = select_experts(
-            x, gate.weight, gate.bias, gate.topk, gate.route_scale, self.all_experts
+        ids, weights, _ = select_experts(
+            hidden_states,
+            gate.weight,
+            gate.bias,
+            gate.topk,
+            gate.route_scale,
+            self.all_experts,
         )
-        return ids
+        return weights.view_as(ids), ids
 
     def forward(
         self,
@@ -384,7 +416,7 @@ class Inkling2MoE(nn.Module):
         loop pass `pass_idx`."""
         capture_fn = self.routing_captures[pass_idx].capture_fn
         if capture_fn is not None:
-            capture_fn(self.routed_expert_ids(x.contiguous()))
+            capture_fn(self._route(x.contiguous())[1])
         if lora is not None:
             raise NotImplementedError(
                 "Inkling2 expert LoRA needs BF16 experts; the NVFP4 / MXFP8 "
@@ -392,6 +424,10 @@ class Inkling2MoE(nn.Module):
             )
         x = x.contiguous()
         gate, experts = self.gate, self.experts
+        if isinstance(experts, MoERunner):
+            assert reduce and push is None
+            # `_route` computes the router logits from the hidden states.
+            return experts(hidden_states=x, router_logits=x)
         is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             is_padding = get_forward_context().is_padding

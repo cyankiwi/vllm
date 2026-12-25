@@ -93,6 +93,7 @@ def _rel_attention_kernel(
     Gate,
     Sink,
     softmax_scale,
+    value_scale,
     num_tokens,
     num_splits,
     stride_q_t,
@@ -219,7 +220,7 @@ def _rel_attention_kernel(
     denom = l_i
     if V.dtype.element_ty == tl.uint8:
         denom = l_i * (1.0 / 256.0)  # undo the 2^-8 software E4M3 decode of V
-    o = acc / tl.where(empty, 1.0, denom)[:, None]
+    o = acc / tl.where(empty, 1.0, denom)[:, None] * value_scale
     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
     if MODE == 0:
         tl.store(
@@ -280,6 +281,7 @@ def rel_attention(
     window: int,
     num_splits: int,
     mode: int,
+    value_scale: float = 1.0,
 ) -> None:
     """Launch `_rel_attention_kernel` over the requests of `cu_seqlens_q`.
 
@@ -352,6 +354,7 @@ def rel_attention(
         gate,
         sinks,
         softmax_scale,
+        value_scale,
         num_tokens,
         num_splits,
         q.stride(0),

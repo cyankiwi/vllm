@@ -527,6 +527,8 @@ def _attn_prologue_kernel(
     stride_kv_n,
     stride_kv_h,
     kv_block_size,
+    kv_k_scale,
+    kv_v_scale,
     stride_bt,
     max_blocks,
     N,
@@ -633,6 +635,8 @@ def _attn_prologue_kernel(
             stride_kv_n,
             stride_kv_h,
             kv_block_size,
+            kv_k_scale,
+            kv_v_scale,
             stride_bt,
             max_blocks,
             N,
@@ -761,6 +765,8 @@ def _kv_conv_tile(
     stride_kv_n,
     stride_kv_h,
     kv_block_size,
+    kv_k_scale,
+    kv_v_scale,
     stride_bt,
     max_blocks,
     N,
@@ -828,6 +834,9 @@ def _kv_conv_tile(
         norm = tl.where(sum_sq > 0, sum_sq * rsqrt(sum_sq), 0.0)
         y = y * tl.minimum(tl.div_rn(clip_threshold, norm + clip_eps), 1.0)[:, None]
         cache = key_cache_ptr
+    if cache.dtype.element_ty.primitive_bitwidth == 8:
+        kv_scale = kv_v_scale if is_v else kv_k_scale
+        y = tl.clamp(tl.div_rn(y, kv_scale), -448.0, 448.0)
     kv_slot = tl.load(kv_slot_ptr + toff, mask=t_mask, other=-1)
     safe = tl.maximum(kv_slot, 0)
     dst = (
@@ -889,6 +898,8 @@ def attention_prologue(
     rel_threshold: float,
     norm_eps: float,
     clip_eps: float = 1e-6,
+    kv_k_scale: float = 1.0,
+    kv_v_scale: float = 1.0,
 ) -> None:
     """Attention input processing in one launch.
 
@@ -977,6 +988,8 @@ def attention_prologue(
         key_cache.stride(1),
         key_cache.stride(2),
         key_cache.shape[1],
+        kv_k_scale,
+        kv_v_scale,
         block_table.stride(0),
         block_table.shape[1],
         cache.shape[2],

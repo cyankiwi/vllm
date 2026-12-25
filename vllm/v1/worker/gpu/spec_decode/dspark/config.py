@@ -97,11 +97,13 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             # MiniMax-M3 ships the draft as a standalone checkpoint
             return spec.get_subfolder_checkpoint("dspark")
         # DeepSeek DSpark can ship the weights inside the target checkpoint.
-        # Mistral Large 4 DSpark drafts ship in BF16.
-        if (
-            not spec.quantization
-            and target.hf_text_config.model_type != "mistral_large_4"
-        ):
+        # Mistral Large 4 DSpark drafts ship in BF16, as do those of Inkling 2
+        # compressed-tensors checkpoints.
+        bf16_draft = target.hf_text_config.model_type == "mistral_large_4" or (
+            target.hf_config.model_type in ("inkling2", "inkling2_loop")
+            and target.quantization == "compressed-tensors"
+        )
+        if not spec.quantization and not bf16_draft:
             spec.quantization = target.quantization
         return target.model
 

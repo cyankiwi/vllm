@@ -10,6 +10,7 @@ running partial block. Residual blocks are stored in bf16; mixes are fp32.
 Looped checkpoints (`loop_config`) are `Inkling2LoopModel` (`loop.py`).
 """
 
+from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Any
 
@@ -25,6 +26,9 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -36,6 +40,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
+    SupportsQuant,
 )
 from vllm.model_executor.models.utils import (
     WeightsMapper,
@@ -165,7 +170,7 @@ class Inkling2DecoderLayer(nn.Module):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: Inkling2QuantConfig | CompressedTensorsConfig | None,
         prefix: str,
         num_passes: int = 1,
     ) -> None:
@@ -191,12 +196,16 @@ class Inkling2DecoderLayer(nn.Module):
             for p in range(num_passes)
         )
         self.conv_state = self.conv_states[0]
+        ct_config = (
+            quant_config if isinstance(quant_config, CompressedTensorsConfig) else None
+        )
         self.attn = Inkling2Attention(
             config,
             self.is_local,
             self.conv_state,
             prefix=f"{prefix}.attn",
             pass_conv_states=self.conv_states[1:],
+            quant_config=ct_config,
         )
         eps = config.rms_norm_eps
         # Local layers: attn_norm; full layers: q/k/v_input_norm, stacked.
@@ -205,12 +214,21 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        expert_format: QuantFormat = (
-            "mxfp8"
-            if quant_config is not None and quant_config.is_mxfp8_layer(layer_id)
-            else "nvfp4"
+        expert_format: QuantFormat | CompressedTensorsConfig
+        if ct_config is not None:
+            expert_format = ct_config
+        elif isinstance(
+            quant_config, Inkling2QuantConfig
+        ) and quant_config.is_mxfp8_layer(layer_id):
+            expert_format = "mxfp8"
+        else:
+            expert_format = "nvfp4"
+        self.mlp = Inkling2MoE(
+            config,
+            expert_format,
+            config.layer_visit_ids(layer_id),
+            prefix=f"model.llm.layers.{layer_id}.mlp",
         )
-        self.mlp = Inkling2MoE(config, expert_format, config.layer_visit_ids(layer_id))
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
                 config.hidden_size, config.sconv_kernel_size, self.conv_state, stream
@@ -249,7 +267,7 @@ class Inkling2Model(nn.Module):
     def __init__(
         self,
         config: Inkling2ModelConfig,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: Inkling2QuantConfig | CompressedTensorsConfig | None,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -274,9 +292,11 @@ class Inkling2Model(nn.Module):
         if get_tensor_model_parallel_world_size() > 1:
             assert self.normalize_values
             group = get_tp_group().cpu_group
-            self.allreduce_workspace = Inkling2AllReduceWorkspace.create(
-                group, config.hidden_size
-            )
+            if not isinstance(quant_config, CompressedTensorsConfig):
+                # `FusedMoE` reduces its own output.
+                self.allreduce_workspace = Inkling2AllReduceWorkspace.create(
+                    group, config.hidden_size
+                )
             if self.allreduce_workspace is not None and self.seq_parallel_paths:
                 vllm_config = get_current_vllm_config()
                 spec = vllm_config.speculative_config
@@ -295,7 +315,7 @@ class Inkling2Model(nn.Module):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: Inkling2QuantConfig | CompressedTensorsConfig | None,
         prefix: str,
     ) -> Inkling2DecoderLayer:
         return Inkling2DecoderLayer(config, layer_id, quant_config, prefix)
@@ -516,6 +536,7 @@ class Inkling2ForConditionalGeneration(
     SupportsEagle3,
     SupportsEncoderCudaGraph,
     SupportsLoRA,
+    SupportsQuant,
 ):
     # LoRA (``lora.py``): adapters use the checkpoint's module names.
     packed_modules_mapping = PACKED_MODULES_MAPPING
@@ -524,6 +545,10 @@ class Inkling2ForConditionalGeneration(
         orig_to_new_substr=LORA_NAME_SUBSTRINGS,
         orig_to_new_prefix=LORA_NAME_PREFIXES,
     )
+
+    def _maybe_apply_model_mapping(self) -> None:
+        """Quantization targets keep the checkpoint's names: the mappings above
+        are only those of LoRA adapters."""
 
     # Weights mirror the checkpoint names after these substitutions, except for
     # the fused per-layer weights in ``_shards``.
@@ -551,7 +576,9 @@ class Inkling2ForConditionalGeneration(
         super().__init__()
         config: Inkling2MMConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
+        assert quant_config is None or isinstance(
+            quant_config, Inkling2QuantConfig | CompressedTensorsConfig
+        )
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
         if vllm_config.model_config.enable_prompt_embeds:
             # The reference applies embed_norm to raw input embeddings, which
@@ -559,6 +586,7 @@ class Inkling2ForConditionalGeneration(
             raise ValueError("Inkling2 does not support prompt embeddings")
         self.config = config
         self.text_config = text_config = config.text_config
+        self.compressed_tensors = isinstance(quant_config, CompressedTensorsConfig)
         self.visual = (
             Inkling2VisionEncoder(config.vision_config, text_config.hidden_size)
             if config.vision_config is not None
@@ -766,6 +794,7 @@ class Inkling2ForConditionalGeneration(
         }
         loaded: set[str] = set()
         visual_weights: list[tuple[str, torch.Tensor]] = []
+        expert_weights = defaultdict[str, list[tuple[str, torch.Tensor]]](list)
         for name, weight in weights:
             if name.startswith("model.visual."):
                 if self.visual is not None:
@@ -773,12 +802,18 @@ class Inkling2ForConditionalGeneration(
                 continue
             for old, new in self._renames:
                 name = name.replace(old, new)
+            if self.compressed_tensors and ".mlp.experts." in name:
+                layer, _, expert_name = name.partition(".mlp.experts.")
+                expert_weights[layer].append((expert_name, weight))
+                continue
             shard_id = None
-            for old, (new, shard) in self._shards.items():
-                if old in name:
-                    name = name.replace(old, new)
-                    shard_id = shard
-                    break
+            # Quantized attention projections are not fused.
+            if name not in params:
+                for old, (new, shard) in self._shards.items():
+                    if old in name:
+                        name = name.replace(old, new)
+                        shard_id = shard
+                        break
             if name not in params:
                 m = re.search(
                     r"\.(layers|attn_queries|mlp_queries)\.(\d+)(?:\.|$)", name
@@ -787,7 +822,11 @@ class Inkling2ForConditionalGeneration(
                     continue
                 raise ValueError(f"Unexpected checkpoint tensor: {name}")
             param = params[name]
-            if param.dtype != weight.dtype:
+            dtypes = {param.dtype, weight.dtype}
+            if self.compressed_tensors and dtypes == {torch.float32, torch.bfloat16}:
+                # LLM Compressor saves e.g. the short convs and the router in fp32.
+                weight = weight.to(param.dtype)
+            elif len(dtypes) > 1:
                 if ".mlp.experts." in name and weight.dtype == torch.bfloat16:
                     raise ValueError(
                         f"{name}: BF16 expert weights are not supported; the "
@@ -805,8 +844,17 @@ class Inkling2ForConditionalGeneration(
             else:
                 loader(param, weight, shard_id)
             loaded.add(name)
+        for i, layer in enumerate(self.model.layers):
+            name = f"model.layers.{i}"
+            if tensors := expert_weights.get(name):
+                loaded |= {
+                    f"{name}.mlp.experts.{n}"
+                    for n in layer.mlp.experts.load_weights(tensors)
+                }
         if self.visual is not None:
             loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
+        if self.compressed_tensors and (missing := params.keys() - loaded):
+            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         return loaded
 
 

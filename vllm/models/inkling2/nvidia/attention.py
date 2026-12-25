@@ -20,8 +20,17 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    LinearBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+    CompressedTensorsKVCacheMethod,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear import (  # noqa: E501
+    get_linear_transform_schemes,
 )
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
@@ -49,7 +58,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from ..configs import Inkling2ModelConfig
-from .lora import add_linear_lora
+from .lora import PACKED_MODULES_MAPPING, add_linear_lora
 from .ops import use_sm100_kernels
 from .ops.attention import (
     _INKLING2_FA4_REL_ATTENTION_KERNEL,
@@ -63,6 +72,18 @@ from .ops.linear import linear
 from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
+
+QKVR_PROJECTIONS = PACKED_MODULES_MAPPING["qkvr"]
+
+
+def _is_quantized(config: CompressedTensorsConfig | None, name: str) -> bool:
+    """Whether the linear layer `name` has a scheme or an online transform."""
+    if config is None:
+        return False
+    layer = LinearBase(0, 0, disable_tp=True)
+    return config.get_scheme_dict(layer, name) is not None or any(
+        get_linear_transform_schemes(layer, name, config.transform_config, {})
+    )
 
 
 @dataclass
@@ -187,6 +208,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         conv_state: InklingConvState,
         prefix: str,
         pass_conv_states: tuple[InklingConvState, ...] = (),
+        quant_config: CompressedTensorsConfig | None = None,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -230,21 +252,44 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         q_side = sum(self.split_sizes[:4])
         self.q_side_splits = [*self.split_sizes[:4], -q_side % 8]
         pad_size = -sum(self.split_sizes) % 8
-        if pad_size:
-            self.split_sizes.append(pad_size)
-        self.qkvr = MergedColumnParallelLinear(
-            config.hidden_size,
-            [size * tp_size for size in self.split_sizes],
-            bias=False,
-            prefix=f"{prefix}.qkvr",
-        )
+        checkpoint_prefix = prefix.replace("model.layers.", "model.llm.layers.", 1)
+        self.qkvr: MergedColumnParallelLinear | None = None
+        if any(
+            _is_quantized(quant_config, f"{checkpoint_prefix}.{proj}")
+            for proj in QKVR_PROJECTIONS
+        ):
+            # Their schemes differ: run the projections one by one.
+            for proj, size in zip(QKVR_PROJECTIONS, self.split_sizes):
+                self.add_module(
+                    proj,
+                    ColumnParallelLinear(
+                        config.hidden_size,
+                        size * tp_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=f"{checkpoint_prefix}.{proj}",
+                        return_bias=False,
+                    ),
+                )
+        else:
+            if pad_size:
+                self.split_sizes.append(pad_size)
+            self.qkvr = MergedColumnParallelLinear(
+                config.hidden_size,
+                [size * tp_size for size in self.split_sizes],
+                bias=False,
+                prefix=f"{prefix}.qkvr",
+            )
         self.wo_ud = RowParallelLinear(
             q_size * tp_size,
             config.hidden_size,
             bias=False,
             reduce_results=False,
-            prefix=f"{prefix}.wo_ud",
+            quant_config=quant_config,
+            prefix=f"{checkpoint_prefix}.wo_ud",
+            return_bias=False,
         )
+        self.wo_ud_quantized = _is_quantized(quant_config, f"{checkpoint_prefix}.wo_ud")
         self.rel_logits_proj = nn.Parameter(
             torch.empty(self.d_rel, self.rel_extent), requires_grad=False
         )
@@ -291,6 +336,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         vllm_config = get_current_vllm_config()
         self.max_decode_query_len = max_decode_query_len(vllm_config)
         cache_dtype = vllm_config.cache_config.cache_dtype
+        # Calibrated scales of the FP8 K/V.
+        self.kv_k_scale = self.kv_v_scale = 1.0
+        kv_scheme = quant_config.kv_cache_scheme if quant_config is not None else None
+        if kv_scheme is not None:
+            CompressedTensorsKVCacheMethod.validate_kv_cache_scheme(kv_scheme)
+            for name in ("k_scale", "v_scale"):
+                scale = nn.Parameter(
+                    torch.ones(1, dtype=torch.float32), requires_grad=False
+                )
+                self.register_parameter(name, scale)
+            if cache_dtype == "auto":
+                cache_dtype = vllm_config.cache_config.cache_dtype = "fp8"
         supported: tuple[str, ...] = ("auto", "bfloat16")
         if current_platform.is_device_capability_family(120):
             supported += ("float16", "fp8", "fp8_e4m3")
@@ -310,6 +367,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             _INKLING2_FA4_REL_ATTENTION_KERNEL.register_warmup()
 
     def process_weights_after_loading(self) -> None:
+        if self.fp8_kv and "k_scale" in self._parameters:
+            self.kv_k_scale, self.kv_v_scale = self.k_scale.item(), self.v_scale.item()
         refill_derived(
             self,
             "rel_proj_shifted",
@@ -337,6 +396,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _project(
         self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
     ) -> list[torch.Tensor]:
+        if self.qkvr is None:
+            return [
+                self.get_submodule(proj)(x)
+                for proj, x in zip(QKVR_PROJECTIONS, (x_q, x_q, x_q, x_q, x_k, x_v))
+            ]
         # ``linear`` on the weight bypasses the layer (and a LoRA wrapper's
         # forward), so the LoRA deltas are added here (no-op without LoRA).
         weight = self.qkvr.weight
@@ -365,7 +429,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.fp8_kv:
-            # Every loop pass owns byte storage containing unit-scale E4M3 KV.
+            # Every loop pass owns byte storage of E4M3 KV in this layer's scales.
             kv_cache = kv_cache.view(torch.float8_e4m3fn)
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
         return (
@@ -409,6 +473,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             output,
             pass_idx,
         )
+        if self.wo_ud_quantized:
+            projected = self.wo_ud(output)
+            return projected if out is None else out.copy_(projected)
         out = linear(output, self.wo_ud.weight, out)
         add_linear_lora(self.wo_ud, out, output)
         return out
@@ -488,6 +555,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 clip_threshold=self.qk_clip,
                 rel_threshold=self.rel_clip,
                 norm_eps=self.eps,
+                kv_k_scale=self.kv_k_scale,
+                kv_v_scale=self.kv_v_scale,
             )
         if decode_splits:
             assert md is not None
@@ -530,6 +599,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             else:
                 out.zero_()
                 lse.zero_()
+            if self.kv_v_scale != 1.0:
+                out.mul_(self.kv_v_scale)
             gate_sink(
                 out,
                 gate[num_decode_tokens:],
@@ -597,9 +668,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_seqlens_q=md.query_start_loc[: num_reqs + 1],
             max_query_len=max_query_len,
             num_actual_tokens=num_tokens,
-            softmax_scale=self.scaling,
+            softmax_scale=self.scaling * self.kv_k_scale,
             is_local=self.is_local,
             num_splits=num_splits,
+            value_scale=self.kv_v_scale,
         )
 
     def _fa4_attention(
@@ -633,7 +705,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 cache_seqlens=md.seq_lens[num_decodes:],
                 cu_seqlens_q=cu_seqlens_q,
                 max_query_len=md.max_query_len,
-                softmax_scale=self.scaling,
+                softmax_scale=self.scaling * self.kv_k_scale,
                 window=self.sliding_window if self.is_local else 0,
                 num_splits=1,
                 mode=MODE_OUT_LSE,
@@ -649,7 +721,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cache_seqlens=md.seq_lens[num_decodes:],
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=bucket_max_seqlen_q(md.max_query_len),
-            softmax_scale=self.scaling,
+            softmax_scale=self.scaling * self.kv_k_scale,
             window_size=self.window_size,
             sheared_bias=rel_logits[: nt + 128],
             num_splits=num_splits,

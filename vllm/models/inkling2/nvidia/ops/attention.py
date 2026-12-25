@@ -1146,6 +1146,7 @@ def rel_decode_attention(
     softmax_scale: float,
     is_local: bool,
     num_splits: int,
+    value_scale: float = 1.0,
 ) -> None:
     """Write the gated bf16 `(T, H * D)` attention output for small batches.
 
@@ -1176,6 +1177,7 @@ def rel_decode_attention(
         softmax_scale,
         extent if is_local else 0,
         num_splits,
+        value_scale=value_scale,
     )
 
 
@@ -1230,6 +1232,8 @@ def _decode_attention(
     softmax_scale: float,
     window: int,
     num_splits: int,
+    *,
+    value_scale: float = 1.0,
 ) -> None:
     """Launch `_rel_verify_kernel` (and the combine for several splits);
     `rel_gate_sinks` None is the draft mode, `window` 0 a full layer."""
@@ -1294,6 +1298,7 @@ def _decode_attention(
             window=window,
             num_splits=num_splits,
             mode=MODE_GATED if fuse_gate else MODE_PARTIAL,
+            value_scale=value_scale,
         )
     if fuse_gate:
         out[num_actual_tokens:].zero_()

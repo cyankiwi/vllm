@@ -5,6 +5,9 @@ from compressed_tensors.transform import TransformConfig, TransformLocation
 from compressed_tensors.utils import is_match
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingExpertsBase,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
@@ -92,7 +95,8 @@ def create_moe_transforms(
 
 class CompressedTensorsMoETransforms(torch.nn.Module):
     """Input transforms of the w13 GEMM (applied in `forward`, after routing) and
-    the w2 GEMM (installed as the experts' post-activation transform)."""
+    the w2 GEMM (installed as the experts' post-activation transform). Humming
+    experts apply both when they process the GEMM inputs."""
 
     def __init__(self, layer: RoutedExperts, transforms: dict[str, TransformTuple]):
         super().__init__()
@@ -110,6 +114,7 @@ class CompressedTensorsMoETransforms(torch.nn.Module):
         }
         self.w13: HadamardTransform | None = None
         self.w2: HadamardTransform | None = None
+        self.humming = False
         for side, tfm in transforms.items():
             transform = HadamardTransform(
                 {0: tfm},
@@ -121,7 +126,13 @@ class CompressedTensorsMoETransforms(torch.nn.Module):
             setattr(self, side, transform)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x if self.w13 is None else self.w13(x)
+        return x if self.w13 is None or self.humming else self.w13(x)
+
+    def _transform_w2(self, x: torch.Tensor) -> torch.Tensor:
+        # hadacore transforms blocks in pairs: NaNs in the unset rows of remote
+        # experts would spread to local rows.
+        assert self.w2 is not None
+        return self.w2(x.nan_to_num(0.0, posinf=0.0, neginf=0.0))
 
     def load_weight(self, name: str, weight: torch.Tensor) -> str | None:
         """Load `<expert>.<proj>.<scheme>_input.weight` (any expert) into the
@@ -148,10 +159,26 @@ class CompressedTensorsMoETransforms(torch.nn.Module):
             )
         kernel = layer.quant_method.moe_kernel
         experts = kernel.fused_experts if kernel is not None else None
+        if isinstance(experts, HummingExpertsBase):
+            self.humming = True
+            for prefix, module in (("w1", self.w13), ("w2", self.w2)):
+                if module is None:
+                    continue
+                tfm = module.transforms[0]
+                if tfm.scheme.type != "hadamard":
+                    raise NotImplementedError(
+                        f"Expert transform {tfm.scheme_name}: Humming experts do not "
+                        f"support type {tfm.scheme.type}"
+                    )
+                block_size = module.weight.partitions[0].size(0)
+                setattr(
+                    experts.quant_config, f"{prefix}_hadamard_block_size", block_size
+                )
+            return
         if type(experts) not in (TritonExperts, TritonWNA16Experts, MarlinExperts):
             raise NotImplementedError(
-                "Compressed-tensors expert transforms require Triton or Marlin "
-                f"experts; selected {type(experts).__name__}"
+                "Compressed-tensors expert transforms require Triton, Marlin or "
+                f"Humming experts; selected {type(experts).__name__}"
             )
         assert isinstance(experts, FusedMoEExpertsModular)
 
@@ -166,4 +193,5 @@ class CompressedTensorsMoETransforms(torch.nn.Module):
                     f"Missing checkpoint matrix for expert transform {tfm.scheme_name}"
                 )
             module.process_weights_after_loading()
-        experts.post_activation_transform = self.w2
+        if self.w2 is not None:
+            experts.post_activation_transform = self._transform_w2
