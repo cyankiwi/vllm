@@ -1508,6 +1508,14 @@ def test_compressed_tensors_moe_transform_input_hadamard(monkeypatch, dist_init)
     )
     assert torch.equal(transforms.w2.weight.partitions[0], matrix)
 
+    if current_platform.is_cuda():
+        # Unset rows (of remote experts) must not affect the others.
+        x = torch.randn(3, 32, device="cuda", dtype=torch.bfloat16)
+        x[1] = 0
+        expected = transforms._transform_w2(x)
+        x[1] = float("nan")
+        assert torch.equal(transforms._transform_w2(x), expected)
+
 
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="FP8 x MXFP4 linear kernels need CUDA"

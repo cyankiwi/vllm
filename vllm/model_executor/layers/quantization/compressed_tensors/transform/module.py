@@ -61,7 +61,8 @@ class HadamardTransform(torch.nn.Module):
                     raise NotImplementedError(
                         f"Layer {layer_name}, scheme {scheme_name}: {dim} size per "
                         f"partition {size} at tensor parallel size {tp_size} is not "
-                        f"divisible by head_dim {scheme.head_dim}"
+                        f"divisible by head_dim {scheme.head_dim}; MoE layers can "
+                        "shard their experts instead (--enable-expert-parallel)"
                     )
 
         # Similar to row/col parallel params, but tensors are separate
