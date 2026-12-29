@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from compressed_tensors.quantization import (
     ActivationOrdering,
     QuantizationArgs,
@@ -34,6 +35,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
     CompressedTensorsKVCacheMethod,
@@ -70,7 +72,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
 # AITER only supports per-channel-per-channel INT8 gemm
@@ -1515,6 +1517,64 @@ def test_compressed_tensors_moe_transform_input_hadamard(monkeypatch, dist_init)
         expected = transforms._transform_w2(x)
         x[1] = float("nan")
         assert torch.equal(transforms._transform_w2(x), expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="hadacore needs CUDA")
+def test_compressed_tensors_replicated_linear_transform(dist_init):
+    """A replicated linear loads its input transform and applies it to the input."""
+    torch.manual_seed(0)
+    rows, cols, block = 128, 256, 128
+    weights = {
+        "num_bits": 4,
+        "type": "int",
+        "strategy": "group",
+        "group_size": block,
+        "symmetric": False,
+    }
+    target = ["model.proj"]
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "pack-quantized",
+            "config_groups": {"group_0": {"targets": target, "weights": weights}},
+            "transform_config": {
+                "config_groups": {"v": _moe_transform(target, head_dim=block)}
+            },
+        }
+    )
+    values = torch.randint(-8, 8, (rows, cols), dtype=torch.int8)
+    zero_point = torch.randint(-2, 3, (rows, cols // block), dtype=torch.int8)
+    scale = (torch.rand(rows, cols // block) * 0.02 + 0.01).bfloat16()
+    hadamard = torch.ones(1, 1)
+    while hadamard.shape[0] < block:
+        hadamard = torch.cat(
+            [torch.cat([hadamard, hadamard]), torch.cat([hadamard, -hadamard])], dim=1
+        )
+
+    with (
+        set_current_vllm_config(VllmConfig()),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        layer = ReplicatedLinear(
+            cols, rows, False, quant_config=config, prefix="model.proj"
+        )
+    params = dict(layer.named_parameters())
+    for name, tensor in {
+        "weight_packed": pack_to_int32(values, 4),
+        "weight_scale": scale,
+        "weight_zero_point": pack_to_int32(zero_point, 4, packed_dim=0),
+        "weight_shape": torch.tensor([rows, cols]),
+        "v_input.weight": hadamard,
+    }.items():
+        layer.weight_loader(params[name], tensor)
+    layer.quant_method.process_weights_after_loading(layer)
+
+    x = torch.randn(4, cols, device="cuda", dtype=torch.bfloat16)
+    rotated = x.float().unflatten(-1, (-1, block)) @ hadamard.cuda() / block**0.5
+    group = [side.repeat_interleave(block, dim=1) for side in (scale, zero_point)]
+    weight = (values - group[1]) * group[0].float()
+    expected = rotated.flatten(-2) @ weight.cuda().T
+    torch.testing.assert_close(layer(x)[0].float(), expected, atol=0.02, rtol=0.02)
 
 
 @pytest.mark.skipif(

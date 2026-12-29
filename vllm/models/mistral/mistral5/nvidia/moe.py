@@ -32,6 +32,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
+from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -248,6 +249,10 @@ class MistralLatentMoE(nn.Module):
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
+        # Mistral's releases keep the latent projections in BF16.
+        latent_quant_config = (
+            None if isinstance(quant_config, Mistral5QuantConfig) else quant_config
+        )
         hidden_size = config.hidden_size
         latent_size = config.moe_latent_size
         num_experts = config.n_routed_experts
@@ -279,7 +284,7 @@ class MistralLatentMoE(nn.Module):
             hidden_size,
             latent_size,
             bias=False,
-            quant_config=None,
+            quant_config=latent_quant_config,
             prefix=f"{prefix}.routed_expert_down_proj",
         )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
@@ -287,7 +292,7 @@ class MistralLatentMoE(nn.Module):
             latent_size,
             hidden_size,
             bias=False,
-            quant_config=None,
+            quant_config=latent_quant_config,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
 

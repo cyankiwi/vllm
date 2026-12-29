@@ -1060,6 +1060,11 @@ def test_mistral5_quantization_config(make_params: Any, mxfp8_linears: bool):
     with pytest.raises(ValueError, match="packed MXFP4"):
         adapt_config_dict(unpacked, defaults={})
 
+    # LLM Compressor checkpoints state their formats in the config.
+    unpacked["quantization"] = {"quant_method": "compressed-tensors"}
+    config = adapt_config_dict(unpacked, defaults={})
+    assert config.quantization_config == {"quant_method": "compressed-tensors"}
+
 
 def test_prepare_mistral5_weights_pairs_weights_with_scales():
     class _DummyLinear(LinearBase):

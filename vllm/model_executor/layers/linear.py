@@ -415,6 +415,9 @@ class ReplicatedLinear(LinearBase):
             self.register_parameter("bias", None)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
+        if isinstance(param, SharedWeightParameter):  # an online transform
+            param.load_column_parallel_weight(loaded_weight)
+            return
         if len(loaded_weight.shape) == 0:
             loaded_weight = loaded_weight.reshape(1)
 

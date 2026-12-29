@@ -724,7 +724,13 @@ def prepare_mistral5_weights(
     stored in BF16 next to their `qscale_weight`."""
     mxfp8_layers: set[str] = set()
     for name, module in root.named_modules():
-        if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
+        # Packed compressed-tensors layers have no `weight`.
+        weight = getattr(module, "weight", None)
+        if (
+            isinstance(module, LinearBase)
+            and weight is not None
+            and weight.dtype == MXFP8_VALUE_DTYPE
+        ):
             parent, dot, leaf = name.rpartition(".")
             shards = packed_modules_mapping.get(leaf, [leaf])
             mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)

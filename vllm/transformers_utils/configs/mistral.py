@@ -435,9 +435,12 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
             "quant_method": "mistral5",
             "mxfp8_linears": bool(quantization),
         }
+    elif quantization and quantization.get("quant_method") == "compressed-tensors":
+        config["quantization_config"] = quantization
     elif quantization:
         raise ValueError(
-            "Quantized Mistral5 checkpoints need packed MXFP4 routed experts."
+            "Quantized Mistral5 checkpoints need packed MXFP4 routed experts or a "
+            "compressed-tensors config."
         )
 
     # Mistral 5 params.json states its context as `max_seq_len` and has no
